@@ -108,6 +108,13 @@ function(use_onnxruntime_home_and_set_paths ORT_HOME ORT_INCLUDE_DIR_VAR ORT_LIB
   else()
     set(ORT_HEADER_DIR ${ORT_HOME}/include)
     set(ORT_LIB_DIR ${ORT_HOME}/lib)
+    # An ONNX Runtime source build installs public headers under
+    # <install>/include/onnxruntime, while the NuGet package places them
+    # directly in <ORT_HOME>/include.
+    if(NOT EXISTS "${ORT_HEADER_DIR}/onnxruntime_c_api.h" AND
+       IS_DIRECTORY "${ORT_HEADER_DIR}/onnxruntime")
+      set(ORT_HEADER_DIR ${ORT_HEADER_DIR}/onnxruntime)
+    endif()
   endif()
 
   if(NOT IS_DIRECTORY ${ORT_HEADER_DIR})

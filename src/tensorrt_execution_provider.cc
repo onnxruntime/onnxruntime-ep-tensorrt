@@ -2881,6 +2881,9 @@ TensorrtExecutionProvider::TensorrtExecutionProvider(TensorrtExecutionProviderFa
   info_ = TensorrtExecutionProviderInfo::FromProviderOptions(provider_options);
   info_.has_trt_options = true;
   device_id_ = info_.device_id;
+  // The EP borrows the user stream: it never destroys it.
+  external_stream_ = info_.has_user_compute_stream;
+  stream_ = static_cast<cudaStream_t>(info_.user_compute_stream);
 
   // Generic session settings override only the corresponding legacy TRT option.
   if (auto it = context_options.find("ep.context_enable"); it != context_options.end()) {
@@ -3195,10 +3198,11 @@ TensorrtExecutionProvider::TensorrtExecutionProvider(TensorrtExecutionProviderFa
   // cudaStreamSynchronize() is not allowed in cuda graph capture.
   //
   // external stream:
-  // If user provides "external" cuda stream, only this cuda stream will be used even if multiple threads are running InferenceSession.Run() concurrently.
-  // So, no need to synchronize different streams after enqueueV3.
+  // If the user provides an "external" CUDA stream, it is still synchronized after enqueueV3. ORT copies the outputs to
+  // CPU before InferenceSession.Run() returns, and TRT EP does this copy on the default stream, which does not wait for
+  // a non-blocking user stream.
   // DLA must complete before its tensor addresses are unregistered at run end.
-  if (!dla_enable_ && (cuda_graph_enable_ || external_stream_)) {
+  if (!dla_enable_ && cuda_graph_enable_) {
     sync_stream_after_enqueue_ = false;
   }
 
@@ -4112,9 +4116,6 @@ OrtStatus* TRTEpEpContextNodeComputeInfo::ComputeImpl(OrtNodeComputeInfo* this_p
   Ort::ThrowOnError(ep.ort_api.KernelContext_GetGPUComputeStream(kernel_context, &cuda_stream));
   cudaStream_t stream = static_cast<cudaStream_t>(cuda_stream);
 
-  // cudaStream_t stream;
-  cudaStreamCreate(&stream);
-
   // Check before using trt_engine
   if (trt_engine == nullptr) {
     return ep.ort_api.CreateStatus(ORT_EP_FAIL, "No engine is found.");
@@ -4326,6 +4327,9 @@ OrtStatus* TRTEpEpContextNodeComputeInfo::ComputeImpl(OrtNodeComputeInfo* this_p
       return replay_status;
     }
   }
+
+  // Complete the work not synchronized above: ORT may copy the outputs to CPU on the default stream.
+  CUDA_RETURN_IF_ERROR(cudaStreamSynchronize(stream));
 
   return nullptr;
 }

@@ -23,12 +23,12 @@ TrtSyncStreamImpl::TrtSyncStreamImpl(TensorrtExecutionProviderFactory& factory, 
   OnSessionRunEnd = OnSessionRunEndImpl;
   Release = ReleaseImpl;
 
+  CUDA_CALL_THROW(cudaSetDevice(static_cast<int>(device_id)));
   const TensorrtExecutionProvider* trt_ep = static_cast<const TensorrtExecutionProvider*>(ep_);
   if (trt_ep->external_stream_) {
     stream_ = trt_ep->stream_;
     own_stream_ = false;
   } else {
-    CUDA_CALL_THROW(cudaSetDevice(static_cast<int>(device_id)));
     cudaStream_t stream = nullptr;
     CUDA_CALL_THROW(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking));
     stream_ = stream;

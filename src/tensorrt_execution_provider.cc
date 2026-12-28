@@ -778,8 +778,9 @@ OrtStatusPtr BindKernelOutput(Ort::KernelContext& ctx,
      * 1. If the output tensor is empty tensor (i.e. any of the dimension is 0) which means element count is 0,
      *    TRT EP does not perform cuda memory copy nor cuda cast to prevent overwriting other location that might belong to other tensors.
      * 2. The cudaMemcpyAsync() and cuda::Impl_Cast() (implemented as _UnaryElementWise() in cuda ep) are all async, but we
-     *    don't need to explicitly call cudaStreamSynchronize() after those APIs due to CUDA EP and TRT EP uses same stream,
-     *    and within the same stream, operations are guaranteed to be executed in order.
+     *    don't need to explicitly call cudaStreamSynchronize() here: within the same stream, operations are guaranteed to be
+     *    executed in order. The copy of the outputs to CPU does not use this stream, so TRTEpNodeComputeInfo::ComputeImpl()
+     *    synchronizes it before returning.
      */
     switch (output_type) {
       CASE_COPY_TENSOR(ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT, float)
@@ -4028,6 +4029,10 @@ OrtStatus* TRTEpNodeComputeInfo::ComputeImpl(OrtNodeComputeInfo* this_ptr, void*
       return replay_status;
     }
   }
+
+  // Complete the work that is not synchronized above, such as the copy of the outputs with a data-dependent shape.
+  // ORT may copy the outputs to CPU on the default stream, which does not wait for this one.
+  CUDA_RETURN_IF_ERROR(cudaStreamSynchronize(stream));
 
   return nullptr;
 }

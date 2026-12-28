@@ -7,9 +7,12 @@
 
 #include <gtest/gtest.h>
 
+#include <cuda_runtime_api.h>
 #include <onnx/onnx_pb.h>
 
 #include <algorithm>
+#include <array>
+#include <chrono>
 #include <cmath>
 #include <filesystem>
 #include <fstream>
@@ -118,6 +121,69 @@ static std::string CreateAddModel(const std::vector<int>& dims) {
   model.SerializeToString(&model_data);
   return model_data;
 }
+
+// Build a model with one node: Y = NonZero(X)
+// Input:  X  float [4]
+// Output: Y  int64 [1, N], where N depends on the values of X
+static std::string CreateNonZeroModel() {
+  ONNX_NAMESPACE::ModelProto model;
+  model.set_ir_version(8);
+  model.add_opset_import()->set_version(13);
+  auto* graph = model.mutable_graph();
+  graph->set_name("nonzero_graph");
+
+  auto* input = graph->add_input();
+  input->set_name("X");
+  auto* input_type = input->mutable_type()->mutable_tensor_type();
+  input_type->set_elem_type(ONNX_NAMESPACE::TensorProto_DataType_FLOAT);
+  input_type->mutable_shape()->add_dim()->set_dim_value(4);
+
+  auto* output = graph->add_output();
+  output->set_name("Y");
+  auto* output_type = output->mutable_type()->mutable_tensor_type();
+  output_type->set_elem_type(ONNX_NAMESPACE::TensorProto_DataType_INT64);
+  output_type->mutable_shape()->add_dim()->set_dim_value(1);
+  output_type->mutable_shape()->add_dim()->set_dim_param("N");
+
+  auto* node = graph->add_node();
+  node->set_op_type("NonZero");
+  node->set_name("nonzero");
+  node->add_input("X");
+  node->add_output("Y");
+  return model.SerializeAsString();
+}
+
+// GPU allocator that delays the copy of a data-dependent output. ORT calls AllocOnStream between the inference and this
+// copy, with the stream that the EP uses for both. For a buffer of `output_size` bytes, the allocator fills it with -1,
+// then submits a host function that holds the stream for one second.
+struct DelayedCopyAllocator : OrtAllocator {
+  DelayedCopyAllocator(const OrtMemoryInfo* memory_info, size_t output_size)
+      : OrtAllocator{}, info(memory_info), delayed_size(output_size) {
+    version = ORT_API_VERSION;
+    Alloc = [](OrtAllocator*, size_t size) -> void* {
+      void* buffer = nullptr;
+      return cudaMalloc(&buffer, size) == cudaSuccess ? buffer : nullptr;
+    };
+    Free = [](OrtAllocator*, void* buffer) { cudaFree(buffer); };
+    Info = [](const OrtAllocator* self) { return static_cast<const DelayedCopyAllocator*>(self)->info; };
+    AllocOnStream = [](OrtAllocator* self, size_t size, OrtSyncStream* stream) -> void* {
+      void* buffer = self->Alloc(self, size);
+      auto* allocator = static_cast<DelayedCopyAllocator*>(self);
+      if (buffer && stream && size == allocator->delayed_size) {
+        cudaMemset(buffer, 0xFF, size);
+        cudaStreamSynchronize(nullptr);
+        auto hold = [](void*) { std::this_thread::sleep_for(std::chrono::seconds(1)); };
+        auto handle = static_cast<cudaStream_t>(Ort::GetApi().SyncStream_GetHandle(stream));
+        allocator->copy_delayed = cudaLaunchHostFunc(handle, hold, nullptr) == cudaSuccess;
+      }
+      return buffer;
+    };
+  }
+
+  const OrtMemoryInfo* info;
+  size_t delayed_size;
+  bool copy_delayed = false;
+};
 
 // Create a synthetic EPContext model with a specific "source" attribute.
 static std::string CreateSyntheticEPContextModel(const std::string& source_attr,
@@ -371,6 +437,45 @@ TEST_F(TensorrtBasicTest, DDSOutputTest) {
 
   auto outputs2 = session.Run(Ort::RunOptions{}, input_names, &input_tensor2, 1, output_names, 1);
   ASSERT_EQ(outputs2.size(), 1u);
+}
+
+// The EP copies a data-dependent output to the ORT buffer after the inference. ORT then copies it to CPU on the default
+// stream, which does not wait for the stream of the EP, so the first copy must be complete when the EP returns.
+// The delay cannot make this test fail when the EP waits. It only has to outlast the end of Run() when the EP does not.
+TEST_F(TensorrtBasicTest, DDSOutputIsCompleteOnCpu) {
+  std::vector<Ort::ConstEpDevice> devices;
+  for (const auto& device : env_->GetEpDevices()) {
+    if (device.EpName() == ep_registration_name_ && device.Device().Type() == OrtHardwareDeviceType_GPU) {
+      devices.push_back(device);
+      break;
+    }
+  }
+  ASSERT_FALSE(devices.empty()) << "No TRT EP device found";
+
+  std::array<float, 4> x = {1.0f, 0.0f, 1.0f, 1.0f};
+  const std::array<int64_t, 1> shape = {4};
+  const std::vector<int64_t> expected = {0, 2, 3};
+  DelayedCopyAllocator allocator(devices[0].GetMemoryInfo(OrtDeviceMemoryType_DEFAULT),
+                                 expected.size() * sizeof(int64_t));
+  env_->RegisterAllocator(&allocator);
+  {
+    Ort::SessionOptions options;
+    options.AddConfigEntry("session.use_env_allocators", "1");
+    options.AppendExecutionProvider_V2(*env_, devices, std::unordered_map<std::string, std::string>{});
+    const auto model = CreateNonZeroModel();
+    Ort::Session session(*env_, model.data(), model.size(), options);
+
+    auto cpu_mem = Ort::MemoryInfo::CreateCpu(OrtArenaAllocator, OrtMemTypeDefault);
+    auto input = Ort::Value::CreateTensor(cpu_mem, x.data(), x.size(), shape.data(), shape.size());
+    const char* input_names[] = {"X"};
+    const char* output_names[] = {"Y"};
+    auto outputs = session.Run(Ort::RunOptions{}, input_names, &input, 1, output_names, 1);
+
+    const auto* y = outputs.at(0).GetTensorData<int64_t>();
+    EXPECT_EQ(std::vector<int64_t>(y, y + outputs[0].GetTensorTypeAndShapeInfo().GetElementCount()), expected);
+    EXPECT_TRUE(allocator.copy_delayed) << "ORT did not allocate the output on the stream of the EP";
+  }
+  env_->UnregisterAllocator(allocator.info);
 }
 
 // Test multi-threaded inference with a single session.
